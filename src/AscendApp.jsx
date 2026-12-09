@@ -10060,9 +10060,57 @@ function JournalScreen({ onBack, onSave, onEntryChange, pendingInquiry=null, pen
   );
 }
 
+/* ── Log chart attribution ──
+   Each session goes to the classes of its class activities (split evenly);
+   with none, to Sit / Stand / Walk by its form (a plain Train counts for
+   Warrior, Restore for Healer). Dailies of your own go to their tied classes.
+   Within a group, the amount is split across the activities done in it. */
+const LOG_BASE = { sitting:"Sit", standing:"Stand", walking:"Walk" };
+const LOG_BASE_CLASS = { train:"warrior", restore:"healer" };
+function activityClassOf(a){
+  if(!a) return null;
+  if(a.category && FUND_OWNER[a.category]) return FUND_OWNER[a.category];
+  /* the most specific class that teaches it (advanced classes are listed last) */
+  const cids=Object.keys(PATH_SKILL_NAMES).filter(c=>PATH_SKILL_NAMES[c]?.has(a.name));
+  return cids.length ? cids[cids.length-1] : null;
+}
+function logShares(s){
+  const acts=(s.activities||[]).filter(Boolean);
+  const byGroup={};
+  acts.forEach(a=>{ const c=activityClassOf(a); if(c){ (byGroup[c]=byGroup[c]||[]).push(a.name); } });
+  let groups=Object.keys(byGroup);
+  if(!groups.length && s.classIds?.length) groups=s.classIds.filter(c=>CLASS_BY_ID[c]);
+  if(!groups.length){
+    const g = LOG_BASE[s.typeId] || LOG_BASE_CLASS[s.typeId] || (s.logged ? null : "Sit");
+    if(!g) return [];
+    groups=[g];
+    if(LOG_BASE[s.typeId]) byGroup[g]=acts.map(a=>a.name);
+  }
+  const out=[];
+  groups.forEach(g=>{
+    const names=[...new Set(byGroup[g]||[])];
+    const label = names.length ? null : (CLASS_BY_ID[g] ? (s.logged && !acts.length ? s.type : "General") : "No activity");
+    if(names.length) names.forEach(n=>out.push({group:g, item:n, w:1/groups.length/names.length}));
+    else out.push({group:g, item:label||"General", w:1/groups.length});
+  });
+  return out;
+}
+/* A colour between two hex colours, t from 0 to 1. */
+function mixHex(a,b,t){
+  const p=h=>{ h=h.replace("#",""); if(h.length===3) h=h.split("").map(x=>x+x).join(""); return [0,2,4].map(i=>parseInt(h.slice(i,i+2),16)); };
+  try{ const A=p(a), B=p(b); return "#"+A.map((v,i)=>Math.round(v+(B[i]-v)*t).toString(16).padStart(2,"0")).join(""); }catch(e){ return a; }
+}
+/* n shades of one colour, from deep to light, the base colour in the middle. */
+function shadesOf(hex,n){
+  if(n<=1) return [hex];
+  return Array.from({length:n},(_,i)=>{ const t=i/(n-1)*2-1; return t<0 ? mixHex(hex,"#1b1b1b",-t*0.45) : mixHex(hex,"#ffffff",t*0.5); });
+}
+
 function LogsScreen({ onBack, sessions, jEntries }){
   const [tab,setTab]=useState("charts"),[exp,setExp]=useState(null);
   const [range,setRange]=useState("week"); // "week" | "month" | "3months" — charts tab only
+  const [metric,setMetric]=useState("min");  // "min" | "xp"
+  const [focus,setFocus]=useState(null);     // null = overview; else a group (Sit/Stand/Walk or a class id)
   const TC={"Sit":C.gold,"Stand":C.sage,"Walk":C.slate,"Move":"#b06a52","Train":"#9b8550","Create":"#6b9e8e","Serve":"#b8834a","Anchor":`rgba(${C.sageRGB},0.55)`};
   const todayISO=new Date().toISOString().slice(0,10);
   const formatDate=d=>{
@@ -10150,7 +10198,6 @@ function LogsScreen({ onBack, sessions, jEntries }){
             );
           }))}
       {tab==="charts" && (()=>{
-        const TC={"Sit":C.gold,"Stand":C.sage,"Walk":C.slate,"Move":"#b06a52","Train":"#9b8550","Create":"#6b9e8e","Serve":"#b8834a"};
         const todayISO=new Date().toISOString().slice(0,10);
         const RANGE_DAYS={week:7,month:30,"3months":90};
         const daysBack=RANGE_DAYS[range];
@@ -10158,11 +10205,33 @@ function LogsScreen({ onBack, sessions, jEntries }){
         // Build per-day, per-type minutes
         const dayData={};
         order.forEach(d=>{ dayData[d]={}; });
+        const BASE_COL={Sit:C.gold, Stand:C.sage, Walk:C.slate};
+        const groupName = g => BASE_COL[g] ? g : (CLASS_BY_ID[g]?.name || g);
+        const groupCol = g => BASE_COL[g] || AC(CLASS_BY_ID[g]?.accent || "#888888");
+        const groupRank = g => BASE_COL[g] ? ["Sit","Stand","Walk"].indexOf(g) : 3+CLASSES.findIndex(c=>c.id===g);
+        const groupTotals={};
         sessions.filter(s=>s.type!=="Anchor").forEach(s=>{
           const d=s.date==="Today"?todayISO:(s.date||todayISO);
           if(!dayData[d]) return; // outside the selected range — not counted in this chart
-          dayData[d][s.type]=(dayData[d][s.type]||0)+s.duration;
+          const amt = metric==="xp" ? (s.xp||0) : (s.duration||0);
+          if(!(amt>0)) return;
+          logShares(s).forEach(sh=>{
+            if(focus && sh.group!==focus) return;
+            const key = focus ? sh.item : sh.group;
+            dayData[d][key]=(dayData[d][key]||0)+amt*sh.w;
+            if(!focus) groupTotals[sh.group]=(groupTotals[sh.group]||0)+amt*sh.w;
+          });
         });
+        /* Series in the legend: only what was logged in this range. */
+        const seriesTotals={};
+        Object.values(dayData).forEach(m=>Object.entries(m).forEach(([k,v])=>{ seriesTotals[k]=(seriesTotals[k]||0)+v; }));
+        const series = focus
+          ? Object.keys(seriesTotals).sort((a,b)=>(a==="General"||a==="No activity")-(b==="General"||b==="No activity") || seriesTotals[b]-seriesTotals[a])
+          : Object.keys(seriesTotals).sort((a,b)=>groupRank(a)-groupRank(b));
+        const shades = focus ? shadesOf(groupCol(focus), series.length) : [];
+        const TC = Object.fromEntries(series.map((k,i)=>[k, focus ? shades[i] : groupCol(k)]));
+        const seriesName = k => focus ? k : groupName(k);
+        const unit = metric==="xp" ? "XP" : "minutes";
         /* Every calendar day in range gets its own bar, empty or not — the
            axis represents the actual range you asked for, not just the
            days that happened to have data. Only the LABEL density thins out
@@ -10178,13 +10247,12 @@ function LogsScreen({ onBack, sessions, jEntries }){
           }
           return { key:d, label, data: dayData[d]||{} };
         });
-        const maxMins=Math.max(30,...activeDays.map(b=>Object.values(b.data||{}).reduce((a,v)=>a+v,0)));
+        const maxMins=Math.max(metric==="xp"?60:30,...activeDays.map(b=>Object.values(b.data||{}).reduce((a,v)=>a+v,0)));
         const chartH=120, chartW=290;
         const perSlot=(chartW-20)/Math.max(activeDays.length,1);
         const barW=Math.max(1, Math.min(32, perSlot*0.72));
         const barX=(i)=> 10 + i*perSlot + (perSlot-barW)/2;
-        // Legend: unique types present
-        const typesUsed=[...new Set(sessions.filter(s=>s.type!=="Anchor").map(s=>s.type))];
+        const typesUsed=series;
         return (
           <div>
             <div style={{display:"flex",gap:"6px",marginBottom:"14px"}}>
@@ -10198,7 +10266,16 @@ function LogsScreen({ onBack, sessions, jEntries }){
                 </button>
               ))}
             </div>
-            <SL title="Time anchored · by day"/>
+            <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:"8px"}}>
+              <SL title={focus ? `${groupName(focus)} · ${unit} by day` : `${metric==="xp"?"XP":"Minutes"} · by day`}/>
+              <div role="group" aria-label="Measure" style={{display:"flex",gap:"2px",marginBottom:"10px",flexShrink:0}}>
+                {[["min","MIN"],["xp","XP"]].map(([id,l])=>(
+                  <button key={id} aria-pressed={metric===id} onClick={()=>setMetric(id)}
+                    style={{padding:"4px 9px",borderRadius:"5px",cursor:"pointer",background:metric===id?`rgba(${C.sageRGB},0.12)`:"none",
+                      border:`0.5px solid ${metric===id?C.sageB:C.bord}`,...dsp("8.5px",metric===id?C.cream:C.muted,400,"0.12em")}}>{l}</button>
+                ))}
+              </div>
+            </div>
             <div style={{background:C.surf,border:`0.5px solid ${C.bord}`,borderRadius:"10px",padding:"16px 12px 10px",marginBottom:"16px"}}>
               {activeDays.length===0
                 ? <div style={{...body("12px",C.muted),fontStyle:"italic",textAlign:"center",padding:"20px 0"}}>No sessions yet.</div>
@@ -10217,11 +10294,12 @@ function LogsScreen({ onBack, sessions, jEntries }){
                       let yOff=0;
                       return (
                         <g key={bucket.key}>
-                          {types.map(([type,mins])=>{
+                          {types.sort((a,b)=>series.indexOf(a[0])-series.indexOf(b[0])).map(([type,mins])=>{
                             const h=(mins/maxMins)*chartH;
                             const y=chartH-yOff-h;
                             yOff+=h;
-                            return <rect key={type} x={barX(i)} y={y} width={barW} height={h} fill={TC[type]||C.muted} rx="2" opacity="0.85"/>;
+                            return <rect key={type} x={barX(i)} y={y} width={barW} height={h} fill={TC[type]||C.muted} rx="2" opacity="0.85"
+                              onClick={focus?undefined:()=>setFocus(type)} style={{cursor:focus?"default":"pointer"}}/>;
                           })}
                           <text x={barX(i)+barW/2} y={chartH+14} textAnchor="middle" fontSize="7.5" fill={C.muted} fontFamily="Cinzel,serif">{bucket.label}</text>
                         </g>
@@ -10233,12 +10311,21 @@ function LogsScreen({ onBack, sessions, jEntries }){
               }
               {/* legend */}
               <div style={{display:"flex",flexWrap:"wrap",gap:"10px",marginTop:"6px",paddingTop:"8px",borderTop:`0.5px solid ${C.bord}`}}>
-                {typesUsed.map(type=>(
-                  <div key={type} style={{display:"flex",alignItems:"center",gap:"5px"}}>
-                    <div style={{width:"8px",height:"8px",borderRadius:"2px",background:TC[type]||C.muted,flexShrink:0}}/>
-                    <span style={{...body("11px",C.muted)}}>{type}</span>
-                  </div>
-                ))}
+                {focus && (
+                  <button onClick={()=>setFocus(null)} aria-label="Back to all"
+                    style={{display:"flex",alignItems:"center",gap:"4px",background:"none",border:`0.5px solid ${C.bord}`,borderRadius:"10px",padding:"1px 8px",cursor:"pointer",...body("11px",C.sageB)}}>← All</button>
+                )}
+                {typesUsed.length===0 && <span style={{...body("11px",C.dim),fontStyle:"italic"}}>Nothing logged in this range{metric==="min"?" with minutes":""}.</span>}
+                {typesUsed.map(type=>{
+                  const Tag = focus ? "div" : "button";
+                  return (
+                    <Tag key={type} {...(focus?{}:{onClick:()=>setFocus(type), "aria-label":`Show ${seriesName(type)} by activity`})}
+                      style={{display:"flex",alignItems:"center",gap:"5px",background:"none",border:"none",padding:0,cursor:focus?"default":"pointer"}}>
+                      <div style={{width:"8px",height:"8px",borderRadius:"2px",background:TC[type]||C.muted,flexShrink:0}}/>
+                      <span style={{...body("11px",C.muted),textDecoration:focus?"none":"underline",textDecorationColor:C.bord,textUnderlineOffset:"3px"}}>{seriesName(type)}</span>
+                    </Tag>
+                  );
+                })}
               </div>
             </div>
             <SL title="All time"/>
