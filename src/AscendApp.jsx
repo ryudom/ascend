@@ -1752,6 +1752,9 @@ function masteryPathsForSession(s){
   });
   (s.activities||[]).forEach(a=>{ if(a.category && FUND_OWNER[a.category]) paths.add(FUND_OWNER[a.category]); });
   (s.classIds||[]).forEach(c=>{ if(CLASS_BY_ID[c]) paths.add(c); });   // a daily of your own, tied to a class
+  /* Train with no class activity is Warrior's; Restore, Healer's (as the log chart counts them). */
+  if(!paths.size && s.typeId==="train") paths.add("warrior");
+  if(!paths.size && s.typeId==="restore") paths.add("healer");
   if(s.typeId==="standing") paths.add("warrior");
   if(s.typeId==="sitting") paths.add("sage");
   const lands = Array.isArray(s.awarenessLanding) ? s.awarenessLanding : [];
